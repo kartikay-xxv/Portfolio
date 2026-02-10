@@ -3,6 +3,11 @@ import { useEffect } from "react";
 const VISITOR_ID_KEY = "macfolio_visitor_id";
 const SESSION_KEY = "macfolio_active_session";
 const VISITOR_DELAY_MS = 2500;
+const FP_TIMEOUT_MS = 4000;
+
+const FINGERPRINT_PUBLIC_KEY = import.meta.env.VITE_FINGERPRINT_PUBLIC_KEY || "";
+const FINGERPRINT_REGION = import.meta.env.VITE_FINGERPRINT_REGION || "ap";
+const THUMBMARK_API_KEY = import.meta.env.VITE_THUMBMARK_API_KEY || "";
 
 export function getVisitorId() {
   try {
@@ -17,6 +22,26 @@ export function getVisitorId() {
     return id;
   } catch {
     // Strict privacy browser blocking storage -> backend uses deterministic fallback hash
+    return null;
+  }
+}
+
+function setStoredVisitorId(id) {
+  if (!id) return;
+  try {
+    localStorage.setItem(VISITOR_ID_KEY, id);
+  } catch {
+    // Ignore storage errors in strict browsers
+  }
+}
+
+function cleanClientReferrer(ref) {
+  if (!ref || ref.includes("__cf_chl_tk")) return null;
+  try {
+    const url = new URL(ref);
+    if (url.hostname === window.location.hostname) return null;
+    return ref;
+  } catch {
     return null;
   }
 }
@@ -94,7 +119,7 @@ export function collectClientMeta() {
     utmSource: params.get("utm_source") || null,
     utmMedium: params.get("utm_medium") || null,
     utmCampaign: params.get("utm_campaign") || null,
-    referrer: document.referrer || null,
+    referrer: cleanClientReferrer(document.referrer),
     landingPath: `${window.location.pathname}${window.location.search}`,
 
     browser,
@@ -116,6 +141,67 @@ export function collectClientMeta() {
     colorScheme,
     webdriver: Boolean(navigator.webdriver),
   };
+}
+
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
+}
+
+async function runStep3Fingerprint(step3) {
+  if (!step3?.provider) return null;
+
+  try {
+    // Apple / Safari / iOS -> Fingerprint.com
+    if (step3.provider === "fingerprint" && FINGERPRINT_PUBLIC_KEY) {
+      const fpMod = await withTimeout(import("@fingerprint/agent"), FP_TIMEOUT_MS);
+      const startFn = fpMod?.start || fpMod?.default?.start;
+      if (!startFn) return null;
+
+      const agent = await withTimeout(
+        Promise.resolve(startFn({ apiKey: FINGERPRINT_PUBLIC_KEY, region: FINGERPRINT_REGION })),
+        FP_TIMEOUT_MS
+      );
+      if (!agent?.get) return null;
+
+      const result = await withTimeout(agent.get(), FP_TIMEOUT_MS);
+      const id = result?.visitor_id || result?.visitorId;
+      if (id) {
+        return {
+          fingerprintId: `fp_${id}`,
+          fpProvider: "fingerprint",
+          fpApiCalled: true,
+          fpIsBot: false,
+        };
+      }
+      return null;
+    }
+
+    // Windows / Android / Chrome -> ThumbmarkJS API
+    if (step3.provider === "thumbmark" && THUMBMARK_API_KEY) {
+      const tmMod = await withTimeout(import("@thumbmarkjs/thumbmarkjs"), FP_TIMEOUT_MS);
+      const Thumbmark = tmMod?.Thumbmark || tmMod?.default?.Thumbmark;
+      if (!Thumbmark) return null;
+
+      const tm = new Thumbmark({ api_key: THUMBMARK_API_KEY, logging: false });
+      const result = await withTimeout(tm.get(), FP_TIMEOUT_MS);
+      if (result?.visitorId) {
+        return {
+          fingerprintId: `tm_${result.visitorId}`,
+          fpProvider: "thumbmark",
+          fpApiCalled: true,
+          fpIsBot: Boolean(result?.info?.classification?.bot),
+        };
+      }
+      return null;
+    }
+  } catch {
+    // Adblocker / network failure -> fail gracefully and fall back to visitor_id
+  }
+
+  return null;
 }
 
 function loadSession() {
@@ -161,6 +247,9 @@ export default function useVisitorLog() {
           visitId: null,
           visitorId: initialVisitorId,
           visitorLogged: false,
+          isBot: 0,
+          knownVisitor: false,
+          step3: null,
           refTag: client.refTag,
           startedAt: Date.now(),
           lastSentSec: 0,
@@ -199,10 +288,24 @@ export default function useVisitorLog() {
     };
 
     const scheduleVisitorLog = () => {
-      if (session.visitorLogged || cancelled) return;
+      if (session.visitorLogged || session.isBot === 1 || cancelled) return;
 
       visitorTimer = setTimeout(async () => {
-        if (cancelled || document.visibilityState === "hidden" || session.visitorLogged) return;
+        if (
+          cancelled ||
+          document.visibilityState === "hidden" ||
+          session.visitorLogged ||
+          session.isBot === 1
+        ) {
+          return;
+        }
+
+        // Only run Step 3 fingerprinting if Step 2 did NOT already recognize the visitor
+        let fpData = null;
+        if (!session.knownVisitor && session.step3) {
+          fpData = await runStep3Fingerprint(session.step3);
+          if (cancelled) return;
+        }
 
         try {
           const res = await fetch("/api/log", {
@@ -210,7 +313,12 @@ export default function useVisitorLog() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               action: "visitor",
+              visitId: session.visitId,
               visitorId: session.visitorId,
+              fingerprintId: fpData?.fingerprintId || null,
+              fpProvider: fpData?.fpProvider || null,
+              fpApiCalled: Boolean(fpData?.fpApiCalled),
+              fpIsBot: Boolean(fpData?.fpIsBot),
               client,
             }),
           });
@@ -218,7 +326,10 @@ export default function useVisitorLog() {
           if (res.ok) {
             const data = await res.json();
             session.visitorLogged = true;
-            if (data?.visitorId) session.visitorId = data.visitorId;
+            if (data?.visitorId) {
+              session.visitorId = data.visitorId;
+              setStoredVisitorId(data.visitorId);
+            }
             saveSession(session);
           }
         } catch {
@@ -242,12 +353,20 @@ export default function useVisitorLog() {
         .then((data) => {
           if (cancelled || !data) return;
           session.visitId = data.visitId ?? null;
-          if (data.visitorId) session.visitorId = data.visitorId;
+          session.isBot = Number(data.isBot ?? 0);
+          session.knownVisitor = Boolean(data.knownVisitor);
+          session.step3 = data.step3 ?? null;
+          if (data.visitorId) {
+            session.visitorId = data.visitorId;
+            setStoredVisitorId(data.visitorId);
+          }
           saveSession(session);
-          scheduleVisitorLog();
+          if (session.isBot === 0) {
+            scheduleVisitorLog();
+          }
         })
         .catch(() => {});
-    } else if (!session.visitorLogged) {
+    } else if (!session.visitorLogged && session.isBot !== 1) {
       scheduleVisitorLog();
     }
 

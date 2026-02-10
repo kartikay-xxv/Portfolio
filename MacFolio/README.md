@@ -6,7 +6,7 @@
 </h1>
 
 An interactive, macOS-inspired desktop portfolio built with **React**, **GSAP**, **Tailwind CSS**, **Zustand**, **Cloudflare Pages Functions**, and **Cloudflare D1**.  
-Explore projects, skills, contact, experience, gallery, trash and a downloadable resume inside draggable, resizable OS windows — backed by real-time edge analytics, a Google OAuth Trash window trap, and a live Discord webhook & slash-command bot.
+Explore projects, skills, contact, experience, gallery, trash and a downloadable resume inside draggable, resizable OS windows — backed by real-time edge analytics, a 3-step bot-free visitor identification waterfall, a Google OAuth Trash window trap, and a live Discord webhook & slash-command bot.
 
 [![React](https://img.shields.io/badge/React-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://react.dev/)
 [![Vite](https://img.shields.io/badge/Vite-646CFF?style=for-the-badge&logo=vite&logoColor=white)](https://vitejs.dev/)
@@ -32,6 +32,7 @@ Explore projects, skills, contact, experience, gallery, trash and a downloadable
 | **State Management** | Zustand, Immer |
 | **UI & Utilities** | `lucide-react`, `react-tooltip`, `react-pdf`, `dayjs` |
 | **Backend & Database** | Cloudflare Pages Functions, Cloudflare D1 (SQLite) |
+| **Analytics & Fingerprinting** | First-Party `HttpOnly` Cookies, `@fingerprint/agent`, `@thumbmarkjs/thumbmarkjs` |
 | **Auth & Notifications** | Google OAuth (Identity Services), Discord Webhooks & Interactions API |
 | **Hosting & Domain** | Cloudflare Pages (Free Tier) + Custom Domain (`kartikay.dev`) |
 
@@ -43,9 +44,9 @@ Explore projects, skills, contact, experience, gallery, trash and a downloadable
 MacFolio/
 ├── functions/
 │   ├── _lib/
-│   │   └── analytics.js    # Bot detection, UA/geo parsing, Discord webhook & Ed25519 verification
+│   │   └── analytics.js    # General bot filter, cookie/geo helpers, Discord webhook & Ed25519 verification
 │   └── api/
-│       ├── log.js          # Visitor/visit logging (POST), live unique count (GET) & Discord alerts
+│       ├── log.js          # 3-step waterfall visitor/visit logging (POST), live unique count (GET) & Discord alerts
 │       ├── gmail-login.js  # Google OAuth token verification, D1 logging & Discord alert
 │       └── discord.js      # Ed25519-verified Discord slash-command handler (D1 queries)
 ├── public/
@@ -56,6 +57,7 @@ MacFolio/
 │   ├── components/         # Navbar, Welcome, Dock, Home, WindowControls
 │   ├── constants/          # Portfolio data, projects, socials, nav/dock/window configs
 │   ├── hoc/                # WindowWrapper HOC (GSAP Draggable, focus & window controls)
+│   ├── hooks/              # useVisitorLog.js (0s visit log, 2.5s waterfall, duration beacons)
 │   ├── store/              # Zustand stores (window.js, location.js, theme.js)
 │   ├── windows/            # Finder, Resume, Text, Image, Terminal, Contact, Safari, Photos, Trash
 │   ├── App.jsx
@@ -96,14 +98,18 @@ MacFolio/
 - **Interactive Trash Window (Google OAuth Trap)** — Styled as a retro hacker/terminal prank window integrated with **Google Sign-In (OAuth)**. Signing in unlocks the prank screen, persists the session across refreshes, logs the Google profile to Cloudflare D1, and triggers a real-time Discord embed in `#gmail-captures` with the user's Google profile thumbnail (tracking both first-time captures and returning logins).
 
 ### Edge Analytics (Cloudflare D1) & Discord Bot
-- **Cloudflare D1 Database (`portfolio-logs`)** — Serverless SQLite logging via Cloudflare Pages Functions across three indexed tables:
-  - `visits` — Raw visit logs with referral/UTM tags (`?ref=...`), duration, bot filtering, geo/ISP metadata, and device/screen info.
-  - `visitors` — Deduplicated unique visitor profiles (`visitor_id`), visit counts, first/last seen timestamps, and linked Gmail accounts.
-  - `gmail_users` — Captured Google OAuth profiles (`google_sub`, email, name, login count, and visitor context).
-- **Smart Deduplication** — Delayed visitor upsertion and refresh deduplication prevent duplicate alerts on page reloads.
+- **Cloudflare D1 Database (`portfolio-logs`)** — Serverless SQLite logging via Cloudflare Pages Functions across four tables:
+  - `visits` — Raw 0s visit logs (humans & filtered bots) with referral/UTM tags (`?ref=...`), session duration, bot detection reasons, geo/IP/ISP metadata, and device/screen info.
+  - `visitors` — Human-only deduplicated unique visitor profiles (`visitor_id`, `unique_visitor_no`, `fingerprint_id`), visit counts, total time spent, first/last seen timestamps, and linked Gmail accounts, backed by an `AFTER DELETE` trigger to keep `unique_visitor_no` sequential.
+  - `gmail_users` — Captured Google OAuth profiles (`google_sub`, email, name, login count, IP/geo, and visitor context).
+  - `api_quota` — Monthly per-provider API usage counters (`fingerprint` & `thumbmark`, capped at `950/month` each to stay strictly within free tiers).
+- **3-Step Waterfall Visitor Identification** — Accurate, zero-cost returning visitor detection:
+  1. **Step 1 — General Bot Filter (0 API calls):** Filters cloud/VPS ASNs, generic hosting/proxy ISPs, bot/headless UAs, spoofed UA brands, `webdriver`, and headless Linux screens. Bots are recorded exclusively in `visits` and never enter `visitors`.
+  2. **Step 2 — First-Party Cookie & `localStorage` Check (0 API calls):** Matches returning human visitors via an `HttpOnly` cookie (`mf_vid`) and `localStorage` `visitor_id` without invoking any external API.
+  3. **Step 3 — Tiered Fingerprinting Fallback:** Runs only when Step 2 misses (new visitors, Incognito, or cleared storage), routing **Apple / Safari / iOS** to **Fingerprint** and **Windows / Android / Chrome** to **ThumbmarkJS** with automatic monthly quota protection and adblocker fallback.
 - **Live Discord Webhooks & Slash Commands** — Organized into dedicated private channels with Ed25519 signature verification (`/api/discord`) and User ID + channel access locks:
-  - Dedicated real-time embed feeds in **`#visits`** (raw hits), **`#visitors`** (new & returning human visitors), and **`#gmail-captures`** (new & returning Google OAuth logins).
-  - On-demand database queries inside **`#commands`**: `/commands`, `/stats`, `/visitors [count]`, `/visits [count]`, `/gmails [count]`, `/bots [count]`, and `/search <query>`.
+  - Dedicated real-time embed feeds (including IP addresses, geo/ISP, and session durations) in **`#visits`** (raw hits), **`#visitors`** (new & returning human visitors), and **`#gmail-captures`** (new & returning Google OAuth logins).
+  - On-demand database queries inside **`#commands`**: `/commands`, `/stats` (including live monthly API quota usage), `/visitors [count]`, `/visits [count]`, `/gmails [count]`, `/bots [count]`, and `/search <query>`.
 
 ---
 
@@ -121,13 +127,13 @@ MacFolio/
 ### Prerequisites
 - **Node.js** (v20.6+ recommended for native `--env-file` support)
 - **npm**
-- A **Cloudflare** account (for Pages + D1) and a **Discord** server/bot application (optional for local UI-only development)
+- A **Cloudflare** account (for Pages + D1), **Fingerprint** + **ThumbmarkJS** free API keys, and a **Discord** server/bot application (optional for local UI-only development)
 
 ### Local Setup
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/kartikay-xxv/Portfolio.git
+   git clone [https://github.com/kartikay-xxv/Portfolio.git](https://github.com/kartikay-xxv/Portfolio.git)
    cd Portfolio/MacFolio
    ```
 
@@ -140,6 +146,9 @@ MacFolio/
    Create a `.env` file in `MacFolio/` for frontend variables (and local Discord command registration):
    ```env
    VITE_GOOGLE_CLIENT_ID=your_google_oauth_client_id
+   VITE_FINGERPRINT_PUBLIC_KEY=your_fingerprint_public_key
+   VITE_FINGERPRINT_REGION=ap
+   VITE_THUMBMARK_API_KEY=your_thumbmark_api_key
    DISCORD_APPLICATION_ID=your_discord_application_id
    DISCORD_MACFOLIO_SERVER_ID=your_discord_server_id
    DISCORD_BOT_TOKEN=your_discord_bot_token
@@ -166,11 +175,14 @@ MacFolio/
    - **Build output directory:** `dist`
 
 2. **D1 Database & Binding**
-   - Create a D1 database (`portfolio-logs`) and initialize the `visits`, `visitors`, and `gmail_users` tables.
+   - Create a D1 database (`portfolio-logs`) and initialize the `visits`, `visitors`, `gmail_users`, and `api_quota` tables (plus the `AFTER DELETE` trigger on `visitors.unique_visitor_no`).
    - Bind the database to your Pages project under **Settings → Bindings** with variable name **`DB`**.
 
 3. **Environment Variables & Secrets (Production)**
    - `VITE_GOOGLE_CLIENT_ID` — Google OAuth Client ID (Text)
+   - `VITE_FINGERPRINT_PUBLIC_KEY` — Fingerprint Public API Key (Text)
+   - `VITE_FINGERPRINT_REGION` — Fingerprint Workspace Region, e.g. `ap` (Text)
+   - `VITE_THUMBMARK_API_KEY` — ThumbmarkJS API Key (Text)
    - `DISCORD_WEBHOOK_VISITS` — Incoming Webhook URL for `#visits` (Secret)
    - `DISCORD_WEBHOOK_VISITORS` — Incoming Webhook URL for `#visitors` (Secret)
    - `DISCORD_WEBHOOK_GMAIL` — Incoming Webhook URL for `#gmail-captures` (Secret)
@@ -185,7 +197,7 @@ MacFolio/
      ```
    - In **Discord Developer Portal → General Information**, set **Interactions Endpoint URL** to:
      ```text
-     https://kartikay.dev/api/discord
+     [https://kartikay.dev/api/discord](https://kartikay.dev/api/discord)
      ```
 
 5. **Custom Domain**

@@ -1,5 +1,12 @@
 import {
   n,
+  VISITOR_COOKIE_NAME,
+  MONTHLY_API_CAP,
+  currentMonthKey,
+  isAppleOrSafari,
+  cleanReferrer,
+  getCookie,
+  buildVisitorCookie,
   formatDuration,
   extractCfMeta,
   detectBot,
@@ -8,6 +15,14 @@ import {
 } from "../_lib/analytics.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
+
+function jsonWithOptionalCookie(data, status = 200, cookieHeader = null) {
+  const headers = new Headers(JSON_HEADERS);
+  if (cookieHeader) {
+    headers.set("Set-Cookie", cookieHeader);
+  }
+  return new Response(JSON.stringify(data), { status, headers });
+}
 
 export async function onRequestGet({ env }) {
   try {
@@ -43,6 +58,7 @@ export async function onRequestPost(context) {
 
   const action = body.action || "visit";
   const now = new Date().toISOString();
+  const cookieVisitorId = getCookie(request, VISITOR_COOKIE_NAME);
 
   // ------------------------------------------------------------------
   // 1. DURATION UPDATE (beacon on tab hide / close)
@@ -51,7 +67,9 @@ export async function onRequestPost(context) {
     const visitId = Number(body.visitId);
     const durationSec = Math.max(0, Math.min(86400, Math.round(Number(body.durationSec) || 0)));
     const deltaSec = Math.max(0, Math.min(86400, Math.round(Number(body.deltaSec) || 0)));
-    const visitorId = typeof body.visitorId === "string" ? body.visitorId : null;
+    const visitorId =
+      cookieVisitorId ||
+      (typeof body.visitorId === "string" ? body.visitorId : null);
 
     try {
       const queries = [];
@@ -91,13 +109,20 @@ export async function onRequestPost(context) {
   // Extract Cloudflare + client details
   const cfMeta = extractCfMeta(request);
   const client = body.client || {};
+  const referrer = cleanReferrer(client.referrer);
   const { isBot, botReason } = detectBot(cfMeta, client);
-  const { visitorId, idSource } = await resolveVisitorId(body.visitorId, cfMeta, client);
+  const { visitorId, idSource } = await resolveVisitorId(
+    body.visitorId,
+    cfMeta,
+    client,
+    cookieVisitorId
+  );
   const location =
     [cfMeta.city, cfMeta.region, cfMeta.country].filter(Boolean).join(", ") || "Unknown";
 
   // ------------------------------------------------------------------
   // 2. INSTANT 0s VISIT LOG -> `visits` table + Discord `#visits`
+  //    Also decides Step 2 (known) vs Step 3 (provider + quota check)
   // ------------------------------------------------------------------
   if (action === "visit") {
     try {
@@ -122,7 +147,7 @@ export async function onRequestPost(context) {
       `)
         .bind(
           visitorId, idSource, now, isBot, n(botReason),
-          n(client.refTag), n(client.utmSource), n(client.utmMedium), n(client.utmCampaign), n(client.referrer), n(client.landingPath),
+          n(client.refTag), n(client.utmSource), n(client.utmMedium), n(client.utmCampaign), n(referrer), n(client.landingPath),
           n(cfMeta.ip), n(cfMeta.isp_org), n(cfMeta.asn), n(cfMeta.continent), n(cfMeta.country), n(cfMeta.region), n(cfMeta.city), n(cfMeta.postal_code),
           n(cfMeta.latitude), n(cfMeta.longitude), n(cfMeta.cf_timezone), n(cfMeta.cf_colo), n(cfMeta.http_protocol), n(cfMeta.tls_version),
           n(client.browser), n(client.os), n(client.deviceType), client.isMobile ? 1 : 0, n(client.screenRes), n(client.viewportRes), n(client.dpr),
@@ -135,12 +160,13 @@ export async function onRequestPost(context) {
 
       const visitLines = [
         `📍 **Location:** ${location}`,
+        `🌍 **IP:** \`${cfMeta.ip || "Unknown"}\``,
         `🌐 **ISP:** ${cfMeta.isp_org || "Unknown"}${cfMeta.asn ? ` (AS${cfMeta.asn})` : ""}`,
         `💻 **Device:** ${client.browser || "?"} on ${client.os || "?"} (${client.deviceType || "desktop"})`,
         `🖥 **Screen:** ${client.screenRes || "?"} | **Mode:** ${client.colorScheme || "?"}`,
         client.landingPath ? `📄 **Path:** \`${client.landingPath}\`` : null,
         client.refTag ? `🏷 **Ref Tag:** \`${client.refTag}\`` : null,
-        client.referrer ? `🔗 **Referrer:** ${client.referrer}` : null,
+        referrer ? `🔗 **Referrer:** ${referrer}` : null,
         isBot ? `🤖 **Bot Reason:** \`${botReason}\`` : null,
       ].filter(Boolean);
 
@@ -154,16 +180,70 @@ export async function onRequestPost(context) {
         })
       );
 
-      return new Response(
-        JSON.stringify({
+      // Step 1: Drop bots immediately (0 Step 3 API calls, never touch `visitors`)
+      if (isBot === 1) {
+        return jsonWithOptionalCookie({
           ok: true,
           visitId,
           visitorId,
           idSource,
-          isBot,
-        }),
-        { status: 200, headers: JSON_HEADERS }
+          isBot: 1,
+          knownVisitor: false,
+          step3: null,
+        });
+      }
+
+      // Step 2: Check if visitor_id (cookie or localStorage) already exists in `visitors`
+      let existing = null;
+      const candidates = [cookieVisitorId, body.visitorId].filter(
+        (v, idx, arr) => typeof v === "string" && v.length >= 8 && arr.indexOf(v) === idx
       );
+
+      for (const candidate of candidates) {
+        const row = await env.DB.prepare(
+          "SELECT visitor_id FROM visitors WHERE visitor_id = ? AND is_bot = 0 LIMIT 1"
+        )
+          .bind(candidate)
+          .first();
+        if (row) {
+          existing = row;
+          break;
+        }
+      }
+
+      if (existing) {
+        return jsonWithOptionalCookie({
+          ok: true,
+          visitId,
+          visitorId: existing.visitor_id,
+          idSource: cookieVisitorId === existing.visitor_id ? "cookie" : idSource,
+          isBot: 0,
+          knownVisitor: true,
+          step3: null,
+        });
+      }
+
+      // Step 3 eligibility: Check monthly API quota for the matched device tier
+      const provider = isAppleOrSafari(client) ? "fingerprint" : "thumbmark";
+      const month = currentMonthKey();
+      const quotaRow = await env.DB.prepare(
+        "SELECT used_count FROM api_quota WHERE month = ? AND provider = ?"
+      )
+        .bind(month, provider)
+        .first();
+
+      const used = Number(quotaRow?.used_count ?? 0);
+      const step3 = used < MONTHLY_API_CAP ? { provider } : null;
+
+      return jsonWithOptionalCookie({
+        ok: true,
+        visitId,
+        visitorId,
+        idSource,
+        isBot: 0,
+        knownVisitor: false,
+        step3,
+      });
     } catch (err) {
       return new Response(JSON.stringify({ ok: false, error: String(err?.message || err) }), {
         status: 500,
@@ -173,36 +253,122 @@ export async function onRequestPost(context) {
   }
 
   // ------------------------------------------------------------------
-  // 3. DELAYED (2.5s) UNIQUE VISITOR UPSERT -> `visitors` table + Discord `#visitors`
+  // 3. DELAYED (2.5s) UNIQUE HUMAN VISITOR UPSERT -> `visitors` + `#visitors`
+  //    Bots NEVER enter `visitors`.
   // ------------------------------------------------------------------
   if (action === "visitor") {
     try {
-      const existing = await env.DB.prepare(
-        "SELECT id, unique_visitor_no, visit_count, total_duration_sec, gmail_email FROM visitors WHERE visitor_id = ?"
-      )
-        .bind(visitorId)
-        .first();
+      const visitId = Number(body.visitId) || null;
+      const fingerprintId =
+        typeof body.fingerprintId === "string" && body.fingerprintId.length >= 6 && body.fingerprintId.length <= 120
+          ? body.fingerprintId
+          : null;
+      const fpProvider =
+        body.fpProvider === "fingerprint" || body.fpProvider === "thumbmark"
+          ? body.fpProvider
+          : null;
+      const fpApiCalled = body.fpApiCalled === true;
+      const fpIsBot = body.fpIsBot === true;
+
+      // Track Step 3 monthly API call count whenever a provider was invoked
+      if (fpApiCalled && fpProvider) {
+        await env.DB.prepare(`
+          INSERT INTO api_quota (month, provider, used_count)
+          VALUES (?, ?, 1)
+          ON CONFLICT(month, provider) DO UPDATE SET used_count = api_quota.used_count + 1
+        `)
+          .bind(currentMonthKey(), fpProvider)
+          .run();
+      }
+
+      // Never insert bots into `visitors` (Step 1 static check or Step 3 Thumbmark bot signal)
+      if (isBot === 1 || fpIsBot) {
+        if (fpIsBot && visitId) {
+          await env.DB.prepare(
+            "UPDATE visits SET is_bot = 1, bot_reason = COALESCE(bot_reason, 'thumbmark_bot') WHERE id = ?"
+          )
+            .bind(visitId)
+            .run();
+        }
+        return jsonWithOptionalCookie({
+          ok: true,
+          visitorId,
+          isBot: 1,
+          skippedVisitorsTable: true,
+        });
+      }
+
+      // Step 2: Check cookie / localStorage visitor_id in `visitors`
+      let existing = null;
+      let matchMethod = null;
+      const candidates = [cookieVisitorId, body.visitorId, visitorId].filter(
+        (v, idx, arr) => typeof v === "string" && v.length >= 8 && arr.indexOf(v) === idx
+      );
+
+      for (const candidate of candidates) {
+        const row = await env.DB.prepare(
+          "SELECT id, visitor_id, unique_visitor_no, visit_count, total_duration_sec, gmail_email, fingerprint_id FROM visitors WHERE visitor_id = ? AND is_bot = 0 LIMIT 1"
+        )
+          .bind(candidate)
+          .first();
+        if (row) {
+          existing = row;
+          matchMethod = candidate === cookieVisitorId ? "cookie" : "localStorage";
+          break;
+        }
+      }
+
+      // Step 3: If Step 2 missed, try matching by `fingerprint_id`
+      if (!existing && fingerprintId) {
+        const fpMatch = await env.DB.prepare(
+          "SELECT id, visitor_id, unique_visitor_no, visit_count, total_duration_sec, gmail_email, fingerprint_id FROM visitors WHERE fingerprint_id = ? AND is_bot = 0 LIMIT 1"
+        )
+          .bind(fingerprintId)
+          .first();
+
+        if (fpMatch) {
+          existing = fpMatch;
+          matchMethod = fpProvider === "fingerprint" ? "Fingerprint" : "ThumbmarkJS";
+        }
+      }
 
       const isReturning = Boolean(existing);
+      const canonicalVisitorId = existing ? existing.visitor_id : visitorId;
+      const finalIdSource = existing ? matchMethod : idSource;
       const newVisitCount = isReturning ? Number(existing.visit_count || 0) + 1 : 1;
 
-      // Assign permanent sequential Unique Visitor No. for human visitors
+      // If Step 3 matched an older visitor_id, re-link the 0s raw visit row to the canonical visitor_id
+      if (existing && visitId && existing.visitor_id !== visitorId) {
+        await env.DB.prepare(
+          "UPDATE visits SET visitor_id = ?, id_source = ? WHERE id = ?"
+        )
+          .bind(canonicalVisitorId, finalIdSource, visitId)
+          .run();
+      }
+
+      // Assign permanent sequential Unique Visitor No. for new human visitors
       let uniqueVisitorNo = existing?.unique_visitor_no ?? null;
-      if (isBot === 0 && uniqueVisitorNo === null) {
+      if (uniqueVisitorNo === null) {
         const maxRow = await env.DB.prepare(
-          "SELECT COALESCE(MAX(unique_visitor_no), 0) AS maxNo FROM visitors"
+          "SELECT COALESCE(MAX(unique_visitor_no), 0) AS maxNo FROM visitors WHERE is_bot = 0"
         ).first();
         uniqueVisitorNo = Number(maxRow?.maxNo ?? 0) + 1;
       }
 
-      // Fetch most recent previous visit's duration (OFFSET 1 skips current 0s visit row)
+      // Fetch previous visit duration (excluding current visit row)
       let prevVisitSec = 0;
-      if (isBot === 0 && isReturning) {
-        const prevVisit = await env.DB.prepare(
-          "SELECT duration_sec FROM visits WHERE visitor_id = ? ORDER BY id DESC LIMIT 1 OFFSET 1"
-        )
-          .bind(visitorId)
-          .first();
+      if (isReturning) {
+        const prevVisit = visitId
+          ? await env.DB.prepare(
+              "SELECT duration_sec FROM visits WHERE visitor_id = ? AND id != ? ORDER BY id DESC LIMIT 1"
+            )
+              .bind(canonicalVisitorId, visitId)
+              .first()
+          : await env.DB.prepare(
+              "SELECT duration_sec FROM visits WHERE visitor_id = ? ORDER BY id DESC LIMIT 1 OFFSET 1"
+            )
+              .bind(canonicalVisitorId)
+              .first();
         prevVisitSec = Number(prevVisit?.duration_sec ?? 0);
       }
 
@@ -210,7 +376,8 @@ export async function onRequestPost(context) {
 
       await env.DB.prepare(`
         INSERT INTO visitors (
-          visitor_id, unique_visitor_no, id_source, is_bot, bot_reason, visit_count, total_duration_sec,
+          visitor_id, unique_visitor_no, fingerprint_id, fp_provider,
+          id_source, is_bot, bot_reason, visit_count, total_duration_sec,
           first_seen, last_seen,
           first_ref_tag, last_ref_tag, first_referrer, last_referrer, last_landing_path,
           first_ip, last_ip, isp_org, asn, continent, country, region, city, postal_code,
@@ -219,7 +386,8 @@ export async function onRequestPost(context) {
           language, languages, client_timezone, cpu_cores, device_memory,
           connection_type, color_scheme, user_agent
         ) VALUES (
-          ?, ?, ?, ?, ?, 1, 0,
+          ?, ?, ?, ?,
+          ?, 0, NULL, 1, 0,
           ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?,
@@ -230,10 +398,10 @@ export async function onRequestPost(context) {
         )
         ON CONFLICT(visitor_id) DO UPDATE SET
           unique_visitor_no = COALESCE(visitors.unique_visitor_no, excluded.unique_visitor_no),
+          fingerprint_id = COALESCE(visitors.fingerprint_id, excluded.fingerprint_id),
+          fp_provider = COALESCE(visitors.fp_provider, excluded.fp_provider),
           visit_count = visitors.visit_count + 1,
           last_seen = excluded.last_seen,
-          is_bot = CASE WHEN visitors.is_bot = 1 OR excluded.is_bot = 1 THEN 1 ELSE 0 END,
-          bot_reason = COALESCE(excluded.bot_reason, visitors.bot_reason),
           last_ref_tag = COALESCE(excluded.last_ref_tag, visitors.last_ref_tag),
           last_referrer = COALESCE(excluded.last_referrer, visitors.last_referrer),
           last_landing_path = excluded.last_landing_path,
@@ -256,9 +424,10 @@ export async function onRequestPost(context) {
           user_agent = COALESCE(excluded.user_agent, visitors.user_agent)
       `)
         .bind(
-          visitorId, uniqueVisitorNo, idSource, isBot, n(botReason),
+          canonicalVisitorId, uniqueVisitorNo, n(fingerprintId), n(fpProvider),
+          finalIdSource,
           now, now,
-          n(client.refTag), n(client.refTag), n(client.referrer), n(client.referrer), n(client.landingPath),
+          n(client.refTag), n(client.refTag), n(referrer), n(referrer), n(client.landingPath),
           n(cfMeta.ip), n(cfMeta.ip), n(cfMeta.isp_org), n(cfMeta.asn), n(cfMeta.continent), n(cfMeta.country), n(cfMeta.region), n(cfMeta.city), n(cfMeta.postal_code),
           n(cfMeta.latitude), n(cfMeta.longitude), n(cfMeta.cf_timezone),
           n(client.browser), n(client.os), n(client.deviceType), client.isMobile ? 1 : 0, n(client.screenRes), n(client.viewportRes), n(client.dpr),
@@ -267,44 +436,47 @@ export async function onRequestPost(context) {
         )
         .run();
 
-      // Send Discord alert to #visitors for human visitors only
-      if (isBot === 0) {
-        const lines = [
-          `🆔 **Unique Visitor No. -** ${uniqueVisitorNo}`,
-          existing?.gmail_email ? `📧 **Known Gmail:** \`${existing.gmail_email}\`` : null,
-          `📍 **Location:** ${location}`,
-          `🌐 **ISP:** ${cfMeta.isp_org || "Unknown"}${cfMeta.asn ? ` (AS${cfMeta.asn})` : ""}`,
-          `💻 **Device:** ${client.browser || "?"} on ${client.os || "?"} (${client.deviceType || "desktop"})`,
-          `🖥 **Screen:** ${client.screenRes || "?"} | **Mode:** ${client.colorScheme || "?"}`,
-          client.refTag ? `🏷 **Ref Tag:** \`${client.refTag}\`` : null,
-          client.referrer ? `🔗 **Referrer:** ${client.referrer}` : null,
-          isReturning ? `⏱ **Prev Time Spent:** ${formatDuration(prevVisitSec)}` : null,
-          isReturning ? `⏳ **Total Time Spent:** ${formatDuration(totalDurationSec)}` : null,
-        ].filter(Boolean);
+      const matchedViaStep3 =
+        isReturning && (matchMethod === "Fingerprint" || matchMethod === "ThumbmarkJS");
 
-        context.waitUntil(
-          sendDiscordWebhook(env.DISCORD_WEBHOOK_VISITORS, {
-            title: isReturning
-              ? `🔁 Returning Visitor (Visit #${newVisitCount})`
-              : `🟢 New Unique Visitor`,
-            description: lines.join("\n"),
-            color: isReturning ? 0x3b82f6 : 0x22c55e,
-            footer: { text: `ID: ${visitorId} (${idSource})` },
-            timestamp: now,
-          })
-        );
-      }
+      const lines = [
+        `🆔 **Unique Visitor No:** ${uniqueVisitorNo}`,
+        matchedViaStep3 ? `🔍 **Matched Via:** ${matchMethod} (Incognito / New Session)` : null,
+        existing?.gmail_email ? `📧 **Known Gmail:** \`${existing.gmail_email}\`` : null,
+        `📍 **Location:** ${location}`,
+        `🌍 **IP:** \`${cfMeta.ip || "Unknown"}\``,
+        `🌐 **ISP:** ${cfMeta.isp_org || "Unknown"}${cfMeta.asn ? ` (AS${cfMeta.asn})` : ""}`,
+        `💻 **Device:** ${client.browser || "?"} on ${client.os || "?"} (${client.deviceType || "desktop"})`,
+        `🖥 **Screen:** ${client.screenRes || "?"} | **Mode:** ${client.colorScheme || "?"}`,
+        client.refTag ? `🏷 **Ref Tag:** \`${client.refTag}\`` : null,
+        referrer ? `🔗 **Referrer:** ${referrer}` : null,
+        isReturning ? `⏱ **Prev Time Spent:** ${formatDuration(prevVisitSec)}` : null,
+        isReturning ? `⏳ **Total Time Spent:** ${formatDuration(totalDurationSec)}` : null,
+      ].filter(Boolean);
 
-      return new Response(
-        JSON.stringify({
+      context.waitUntil(
+        sendDiscordWebhook(env.DISCORD_WEBHOOK_VISITORS, {
+          title: isReturning
+            ? `🔁 Returning Visitor (Visit #${newVisitCount})`
+            : `🟢 New Unique Visitor`,
+          description: lines.join("\n"),
+          color: isReturning ? 0x3b82f6 : 0x22c55e,
+          footer: { text: `ID: ${canonicalVisitorId} (${finalIdSource})` },
+          timestamp: now,
+        })
+      );
+
+      return jsonWithOptionalCookie(
+        {
           ok: true,
-          visitorId,
+          visitorId: canonicalVisitorId,
           uniqueVisitorNo,
           isReturning,
           visitCount: newVisitCount,
-          isBot,
-        }),
-        { status: 200, headers: JSON_HEADERS }
+          isBot: 0,
+        },
+        200,
+        buildVisitorCookie(canonicalVisitorId)
       );
     } catch (err) {
       return new Response(JSON.stringify({ ok: false, error: String(err?.message || err) }), {

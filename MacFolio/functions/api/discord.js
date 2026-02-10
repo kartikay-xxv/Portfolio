@@ -1,4 +1,6 @@
 import {
+  MONTHLY_API_CAP,
+  currentMonthKey,
   formatDuration,
   shortTime,
   verifyDiscordSignature,
@@ -91,19 +93,19 @@ export async function onRequestPost({ request, env }) {
   }
 
   // 4. Optional security locks (User ID + #commands Channel ID)
-const userId = interaction.member?.user?.id || interaction.user?.id;
-if (
-  env.DISCORD_USER_ID &&
-  String(userId).trim() !== String(env.DISCORD_USER_ID).trim()
-) {
-  return jsonResponse({
-    type: 4,
-    data: {
-      content: `⛔ Unauthorized user. Discord sent: \`${userId}\``,
-      flags: 64,
-    },
-  });
-}
+  const userId = interaction.member?.user?.id || interaction.user?.id;
+  if (
+    env.DISCORD_USER_ID &&
+    String(userId).trim() !== String(env.DISCORD_USER_ID).trim()
+  ) {
+    return jsonResponse({
+      type: 4,
+      data: {
+        content: `⛔ Unauthorized user. Discord sent: \`${userId}\``,
+        flags: 64,
+      },
+    });
+  }
 
   if (
     env.DISCORD_COMMANDS_CHANNEL_ID &&
@@ -128,7 +130,7 @@ if (
       const guide = [
         "**📊 `/stats`**",
         "• **Usage:** `/stats`",
-        "• **What it does:** Shows live totals (Unique Humans, Active Last 24h, Gmail Captures, Total Raw Visits, Bots Filtered) plus your top 5 `?ref` tags.",
+        "• **What it does:** Shows live totals (Unique Humans, Active Last 24h, Gmail Captures, Total Raw Visits, Bots Filtered), Step 3 monthly API quota usage, and top 5 `?ref` tags.",
         "",
         "**👥 `/visitors`**",
         "• **Usage:** `/visitors` *(latest 1)* · `/visitors count:5` *(latest 1–25)*",
@@ -144,7 +146,7 @@ if (
         "",
         "**🤖 `/bots`**",
         "• **Usage:** `/bots` *(latest 1)* · `/bots count:10` *(latest 1–25)*",
-        "• **What it does:** Fetches filtered bot entries from `visitors` showing ISP, ASN, location, detection `bot_reason`, hit count, and last seen.",
+        "• **What it does:** Fetches filtered bot hits from `visits` showing ISP, ASN, location, detection `bot_reason`, and timestamp.",
         "",
         "**🔎 `/search`**",
         "• **Usage:** `/search query:resume` · `/search query:gmail.com` · `/search query:mumbai`",
@@ -177,14 +179,15 @@ if (
     // ------------------------------------------------------------------
     if (cmd === "stats") {
       const todayIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const month = currentMonthKey();
 
-      const [humans, bots, totalVisits, gmails, last24h, topRefs] =
+      const [humans, bots, totalVisits, gmails, last24h, topRefs, quotaRows] =
         await Promise.all([
           env.DB.prepare(
             "SELECT COUNT(*) AS c FROM visitors WHERE is_bot = 0"
           ).first(),
           env.DB.prepare(
-            "SELECT COUNT(*) AS c FROM visitors WHERE is_bot = 1"
+            "SELECT COUNT(*) AS c FROM visits WHERE is_bot = 1"
           ).first(),
           env.DB.prepare("SELECT COUNT(*) AS c FROM visits").first(),
           env.DB.prepare("SELECT COUNT(*) AS c FROM gmail_users").first(),
@@ -196,7 +199,17 @@ if (
           env.DB.prepare(
             "SELECT last_ref_tag AS tag, COUNT(*) AS c FROM visitors WHERE is_bot = 0 AND last_ref_tag IS NOT NULL GROUP BY last_ref_tag ORDER BY c DESC LIMIT 5"
           ).all(),
+          env.DB.prepare(
+            "SELECT provider, used_count FROM api_quota WHERE month = ?"
+          )
+            .bind(month)
+            .all(),
         ]);
+
+      const quotaMap = {};
+      for (const r of quotaRows?.results || []) {
+        quotaMap[r.provider] = Number(r.used_count ?? 0);
+      }
 
       const refLines = (topRefs?.results || []).map(
         (r) => `• \`${r.tag}\`: **${r.c}**`
@@ -208,6 +221,7 @@ if (
         `🎣 **Gmail Captures:** ${gmails?.c ?? 0}`,
         `📝 **Total Raw Visits:** ${totalVisits?.c ?? 0}`,
         `🤖 **Bots Filtered:** ${bots?.c ?? 0}`,
+        `🔑 **API Quota (${month}):** Fingerprint \`${quotaMap.fingerprint ?? 0}/${MONTHLY_API_CAP}\` · ThumbmarkJS \`${quotaMap.thumbmark ?? 0}/${MONTHLY_API_CAP}\``,
         refLines.length ? `\n🏷 **Top Ref Tags:**\n${refLines.join("\n")}` : null,
       ]
         .filter(Boolean)
@@ -234,7 +248,7 @@ if (
     if (cmd === "visitors") {
       const limit = getCount(interaction);
       const { results } = await env.DB.prepare(`
-        SELECT visitor_id, gmail_email, visit_count, total_duration_sec, last_seen,
+        SELECT visitor_id, unique_visitor_no, gmail_email, visit_count, total_duration_sec, last_seen,
                city, region, country, isp_org, browser, os, screen_res, last_ref_tag
         FROM visitors
         WHERE is_bot = 0
@@ -253,8 +267,9 @@ if (
 
       const blocks = results.map((v, i) => {
         const loc = [v.city, v.country].filter(Boolean).join(", ") || "?";
+        const badge = v.unique_visitor_no ? `#${v.unique_visitor_no} · ` : "";
         return [
-          `**${i + 1}. ${loc}** (${v.visit_count}x · ${formatDuration(v.total_duration_sec)})`,
+          `**${i + 1}. ${badge}${loc}** (${v.visit_count}x · ${formatDuration(v.total_duration_sec)})`,
           v.gmail_email ? `📧 \`${v.gmail_email}\`` : null,
           `💻 ${v.browser || "?"} / ${v.os || "?"} · ${v.screen_res || "?"}`,
           `🌐 ${v.isp_org || "?"}${v.last_ref_tag ? ` · 🏷 \`${v.last_ref_tag}\`` : ""}`,
@@ -365,15 +380,15 @@ if (
     }
 
     // ------------------------------------------------------------------
-    // /bots [count] (default 1, max 25)
+    // /bots [count] (default 1, max 25) — reads from `visits` (bots never enter `visitors`)
     // ------------------------------------------------------------------
     if (cmd === "bots") {
       const limit = getCount(interaction);
       const { results } = await env.DB.prepare(`
-        SELECT last_seen, visit_count, bot_reason, city, country, isp_org, asn
-        FROM visitors
+        SELECT visited_at, bot_reason, city, country, isp_org, asn, ip
+        FROM visits
         WHERE is_bot = 1
-        ORDER BY last_seen DESC
+        ORDER BY visited_at DESC
         LIMIT ?
       `)
         .bind(limit)
@@ -388,7 +403,7 @@ if (
 
       const blocks = results.map((b, i) => {
         const loc = [b.city, b.country].filter(Boolean).join(", ") || "?";
-        return `🤖 **${i + 1}. ${b.isp_org || "?"}** (AS${b.asn || "?"}) · ${loc}\nReason: \`${b.bot_reason || "?"}\` · ${b.visit_count}x · ${shortTime(b.last_seen)}`;
+        return `🤖 **${i + 1}. ${b.isp_org || "?"}** (AS${b.asn || "?"}) · ${loc}\nIP: \`${b.ip || "?"}\` · Reason: \`${b.bot_reason || "?"}\` · ${shortTime(b.visited_at)}`;
       });
 
       const title =

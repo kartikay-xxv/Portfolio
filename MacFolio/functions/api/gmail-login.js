@@ -1,5 +1,7 @@
 import {
   n,
+  VISITOR_COOKIE_NAME,
+  getCookie,
   extractCfMeta,
   resolveVisitorId,
   sendDiscordWebhook,
@@ -71,7 +73,8 @@ export async function onRequestPost(context) {
 
   const cfMeta = extractCfMeta(request);
   const client = body.client || {};
-  const { visitorId } = await resolveVisitorId(body.visitorId, cfMeta, client);
+  const cookieVisitorId = getCookie(request, VISITOR_COOKIE_NAME);
+  const { visitorId } = await resolveVisitorId(body.visitorId, cfMeta, client, cookieVisitorId);
   const now = new Date().toISOString();
 
   try {
@@ -176,11 +179,12 @@ export async function onRequestPost(context) {
       [cfMeta.city, cfMeta.region, cfMeta.country].filter(Boolean).join(", ") || "Unknown";
 
     const lines = [
-      `🆔 **Unique Gmail No. -** ${uniqueGmailNo}`,
+      `🆔 **Unique Gmail No.:** ${uniqueGmailNo}`,
       `👤 **Name:** ${payload.name || "Unknown"}`,
       `📧 **Email:** \`${email}\``,
       payload.hd ? `🏢 **Org Domain:** ${payload.hd}` : null,
       `📍 **Location:** ${location}`,
+      `🌍 **IP:** \`${cfMeta.ip || "Unknown"}\``,
       `🌐 **ISP:** ${cfMeta.isp_org || "Unknown"}`,
       `💻 **Device:** ${client.browser || "?"} on ${client.os || "?"} (${client.screenRes || "?"})`,
       client.refTag ? `🏷 **Ref Tag:** \`${client.refTag}\`` : null,
