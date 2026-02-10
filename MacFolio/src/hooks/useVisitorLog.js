@@ -7,6 +7,7 @@ const FP_TIMEOUT_MS = 4000;
 
 const FINGERPRINT_PUBLIC_KEY = import.meta.env.VITE_FINGERPRINT_PUBLIC_KEY || "";
 const FINGERPRINT_REGION = import.meta.env.VITE_FINGERPRINT_REGION || "ap";
+const FINGERPRINT_ENDPOINT = import.meta.env.VITE_FINGERPRINT_ENDPOINT || "";
 
 export function getVisitorId() {
   try {
@@ -157,8 +158,16 @@ async function runStep3Fingerprint(step3) {
     const startFn = fpMod?.start || fpMod?.default?.start;
     if (!startFn) return null;
 
+    const options = {
+      apiKey: FINGERPRINT_PUBLIC_KEY,
+      region: FINGERPRINT_REGION,
+    };
+    if (FINGERPRINT_ENDPOINT) {
+      options.endpoints = FINGERPRINT_ENDPOINT;
+    }
+
     const agent = await withTimeout(
-      Promise.resolve(startFn({ apiKey: FINGERPRINT_PUBLIC_KEY, region: FINGERPRINT_REGION })),
+      Promise.resolve(startFn(options)),
       FP_TIMEOUT_MS
     );
     if (!agent?.get) return null;

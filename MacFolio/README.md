@@ -32,7 +32,7 @@ Explore projects, skills, contact, experience, gallery, trash and a downloadable
 | **State Management** | Zustand, Immer |
 | **UI & Utilities** | `lucide-react`, `react-tooltip`, `react-pdf`, `dayjs` |
 | **Backend & Database** | Cloudflare Pages Functions, Cloudflare D1 (SQLite) |
-| **Analytics & Fingerprinting** | First-Party `HttpOnly` Cookies, `@fingerprint/agent` |
+| **Analytics & Fingerprinting** | First-Party `HttpOnly` Cookies, `@fingerprint/agent` + Cloudflare Proxy Worker |
 | **Auth & Notifications** | Google OAuth (Identity Services), Discord Webhooks & Interactions API |
 | **Hosting & Domain** | Cloudflare Pages (Free Tier) + Custom Domain (`kartikay.dev`) |
 
@@ -106,7 +106,7 @@ MacFolio/
 - **3-Step Waterfall Visitor Identification** — Accurate, zero-cost returning visitor detection:
   1. **Step 1 — General Bot Filter (0 API calls):** Filters cloud/VPS ASNs, generic hosting/proxy ISPs, bot/headless UAs, spoofed UA brands, `webdriver`, and headless Linux screens. Bots are recorded exclusively in `visits` and never enter `visitors`.
   2. **Step 2 — First-Party Cookie & `localStorage` Check (0 API calls):** Matches returning human visitors via an `HttpOnly` cookie (`mf_vid`) and `localStorage` `visitor_id` without invoking any external API.
-  3. **Step 3 — Fingerprint Fallback:** Runs only when Step 2 misses (new visitors, Incognito/Private windows, or cleared storage) via `@fingerprint/agent` with automatic monthly quota protection and graceful adblocker fallback.
+  3. **Step 3 — Fingerprint Fallback (First-Party Proxy):** Runs only when Step 2 misses (new visitors, Incognito/Private windows, or cleared storage) via `@fingerprint/agent` routed through a first-party Cloudflare Proxy Worker to bypass ad blockers, with automatic monthly quota protection and graceful fallback.
 - **Live Discord Webhooks & Slash Commands** — Organized into dedicated private channels with Ed25519 signature verification (`/api/discord`) and User ID + channel access locks:
   - Dedicated real-time embed feeds (including IP addresses, geo/ISP, and session durations) in **`#visits`** (raw hits), **`#visitors`** (new & returning human visitors), and **`#gmail-captures`** (new & returning Google OAuth logins).
   - On-demand database queries inside **`#commands`**: `/commands`, `/stats` (including live monthly Fingerprint API quota usage), `/visitors [count]`, `/visits [count]`, `/gmails [count]`, `/bots [count]`, and `/search <query>`.
@@ -127,7 +127,7 @@ MacFolio/
 ### Prerequisites
 - **Node.js** (v20.6+ recommended for native `--env-file` support)
 - **npm**
-- A **Cloudflare** account (for Pages + D1), a **Fingerprint** free Public API key, and a **Discord** server/bot application (optional for local UI-only development)
+- A **Cloudflare** account (for Pages + D1 + Proxy Worker), a **Fingerprint** free Public API key, and a **Discord** server/bot application (optional for local UI-only development)
 
 ### Local Setup
 
@@ -148,6 +148,7 @@ MacFolio/
    VITE_GOOGLE_CLIENT_ID=your_google_oauth_client_id
    VITE_FINGERPRINT_PUBLIC_KEY=your_fingerprint_public_key
    VITE_FINGERPRINT_REGION=ap
+   VITE_FINGERPRINT_ENDPOINT=[https://your-domain.dev/your-proxy-path/?region=ap](https://your-domain.dev/your-proxy-path/?region=ap)
    DISCORD_APPLICATION_ID=your_discord_application_id
    DISCORD_MACFOLIO_SERVER_ID=your_discord_server_id
    DISCORD_BOT_TOKEN=your_discord_bot_token
@@ -177,10 +178,14 @@ MacFolio/
    - Create a D1 database (`portfolio-logs`) and initialize the `visits`, `visitors`, `gmail_users`, and `api_quota` tables (plus the `AFTER DELETE` trigger on `visitors.unique_visitor_no`).
    - Bind the database to your Pages project under **Settings → Bindings** with variable name **`DB`**.
 
-3. **Environment Variables & Secrets (Production)**
+3. **Fingerprint Cloudflare Proxy Integration (Recommended)**
+   - In **Fingerprint Dashboard → Libraries & integrations → Cloudflare**, connect a scoped Cloudflare API token (`Workers Scripts: Write` & `Workers Routes: Write`) to deploy a first-party proxy Worker on your custom domain and prevent ad blockers from blocking Step 3 identification.
+
+4. **Environment Variables & Secrets (Production)**
    - `VITE_GOOGLE_CLIENT_ID` — Google OAuth Client ID (Text)
    - `VITE_FINGERPRINT_PUBLIC_KEY` — Fingerprint Public API Key (Text)
    - `VITE_FINGERPRINT_REGION` — Fingerprint Workspace Region, e.g. `ap` (Text)
+   - `VITE_FINGERPRINT_ENDPOINT` — First-party Cloudflare Proxy Worker endpoint URL (Text, optional)
    - `DISCORD_WEBHOOK_VISITS` — Incoming Webhook URL for `#visits` (Secret)
    - `DISCORD_WEBHOOK_VISITORS` — Incoming Webhook URL for `#visitors` (Secret)
    - `DISCORD_WEBHOOK_GMAIL` — Incoming Webhook URL for `#gmail-captures` (Secret)
@@ -188,7 +193,7 @@ MacFolio/
    - `DISCORD_USER_ID` — Your personal numeric Discord User ID (Text)
    - `DISCORD_COMMANDS_CHANNEL_ID` — Your `#commands` Channel ID (Text)
 
-4. **Register Discord Slash Commands & Interactions Endpoint**
+5. **Register Discord Slash Commands & Interactions Endpoint**
    - Run the guild command registration script once from `MacFolio/`:
      ```bash
      node --env-file=.env register-discord.mjs
@@ -198,7 +203,7 @@ MacFolio/
      [https://kartikay.dev/api/discord](https://kartikay.dev/api/discord)
      ```
 
-5. **Custom Domain**
+6. **Custom Domain**
    - Connect your custom domain under **Cloudflare Pages → Custom domains** for automatic SSL and global edge delivery.
 
 ---
