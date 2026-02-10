@@ -32,7 +32,7 @@ Explore projects, skills, contact, experience, gallery, trash and a downloadable
 | **State Management** | Zustand, Immer |
 | **UI & Utilities** | `lucide-react`, `react-tooltip`, `react-pdf`, `dayjs` |
 | **Backend & Database** | Cloudflare Pages Functions, Cloudflare D1 (SQLite) |
-| **Analytics & Fingerprinting** | First-Party `HttpOnly` Cookies, `@fingerprint/agent`, `@thumbmarkjs/thumbmarkjs` |
+| **Analytics & Fingerprinting** | First-Party `HttpOnly` Cookies, `@fingerprint/agent` |
 | **Auth & Notifications** | Google OAuth (Identity Services), Discord Webhooks & Interactions API |
 | **Hosting & Domain** | Cloudflare Pages (Free Tier) + Custom Domain (`kartikay.dev`) |
 
@@ -102,14 +102,14 @@ MacFolio/
   - `visits` — Raw 0s visit logs (humans & filtered bots) with referral/UTM tags (`?ref=...`), session duration, bot detection reasons, geo/IP/ISP metadata, and device/screen info.
   - `visitors` — Human-only deduplicated unique visitor profiles (`visitor_id`, `unique_visitor_no`, `fingerprint_id`), visit counts, total time spent, first/last seen timestamps, and linked Gmail accounts, backed by an `AFTER DELETE` trigger to keep `unique_visitor_no` sequential.
   - `gmail_users` — Captured Google OAuth profiles (`google_sub`, email, name, login count, IP/geo, and visitor context).
-  - `api_quota` — Monthly per-provider API usage counters (`fingerprint` & `thumbmark`, capped at `950/month` each to stay strictly within free tiers).
+  - `api_quota` — Monthly Fingerprint API usage counter (capped at `950/month` to stay strictly within the free tier).
 - **3-Step Waterfall Visitor Identification** — Accurate, zero-cost returning visitor detection:
   1. **Step 1 — General Bot Filter (0 API calls):** Filters cloud/VPS ASNs, generic hosting/proxy ISPs, bot/headless UAs, spoofed UA brands, `webdriver`, and headless Linux screens. Bots are recorded exclusively in `visits` and never enter `visitors`.
   2. **Step 2 — First-Party Cookie & `localStorage` Check (0 API calls):** Matches returning human visitors via an `HttpOnly` cookie (`mf_vid`) and `localStorage` `visitor_id` without invoking any external API.
-  3. **Step 3 — Tiered Fingerprinting Fallback:** Runs only when Step 2 misses (new visitors, Incognito, or cleared storage), routing **Apple / Safari / iOS** to **Fingerprint** and **Windows / Android / Chrome** to **ThumbmarkJS** with automatic monthly quota protection and adblocker fallback.
+  3. **Step 3 — Fingerprint Fallback:** Runs only when Step 2 misses (new visitors, Incognito/Private windows, or cleared storage) via `@fingerprint/agent` with automatic monthly quota protection and graceful adblocker fallback.
 - **Live Discord Webhooks & Slash Commands** — Organized into dedicated private channels with Ed25519 signature verification (`/api/discord`) and User ID + channel access locks:
   - Dedicated real-time embed feeds (including IP addresses, geo/ISP, and session durations) in **`#visits`** (raw hits), **`#visitors`** (new & returning human visitors), and **`#gmail-captures`** (new & returning Google OAuth logins).
-  - On-demand database queries inside **`#commands`**: `/commands`, `/stats` (including live monthly API quota usage), `/visitors [count]`, `/visits [count]`, `/gmails [count]`, `/bots [count]`, and `/search <query>`.
+  - On-demand database queries inside **`#commands`**: `/commands`, `/stats` (including live monthly Fingerprint API quota usage), `/visitors [count]`, `/visits [count]`, `/gmails [count]`, `/bots [count]`, and `/search <query>`.
 
 ---
 
@@ -127,7 +127,7 @@ MacFolio/
 ### Prerequisites
 - **Node.js** (v20.6+ recommended for native `--env-file` support)
 - **npm**
-- A **Cloudflare** account (for Pages + D1), **Fingerprint** + **ThumbmarkJS** free API keys, and a **Discord** server/bot application (optional for local UI-only development)
+- A **Cloudflare** account (for Pages + D1), a **Fingerprint** free Public API key, and a **Discord** server/bot application (optional for local UI-only development)
 
 ### Local Setup
 
@@ -148,7 +148,6 @@ MacFolio/
    VITE_GOOGLE_CLIENT_ID=your_google_oauth_client_id
    VITE_FINGERPRINT_PUBLIC_KEY=your_fingerprint_public_key
    VITE_FINGERPRINT_REGION=ap
-   VITE_THUMBMARK_API_KEY=your_thumbmark_api_key
    DISCORD_APPLICATION_ID=your_discord_application_id
    DISCORD_MACFOLIO_SERVER_ID=your_discord_server_id
    DISCORD_BOT_TOKEN=your_discord_bot_token
@@ -182,7 +181,6 @@ MacFolio/
    - `VITE_GOOGLE_CLIENT_ID` — Google OAuth Client ID (Text)
    - `VITE_FINGERPRINT_PUBLIC_KEY` — Fingerprint Public API Key (Text)
    - `VITE_FINGERPRINT_REGION` — Fingerprint Workspace Region, e.g. `ap` (Text)
-   - `VITE_THUMBMARK_API_KEY` — ThumbmarkJS API Key (Text)
    - `DISCORD_WEBHOOK_VISITS` — Incoming Webhook URL for `#visits` (Secret)
    - `DISCORD_WEBHOOK_VISITORS` — Incoming Webhook URL for `#visitors` (Secret)
    - `DISCORD_WEBHOOK_GMAIL` — Incoming Webhook URL for `#gmail-captures` (Secret)

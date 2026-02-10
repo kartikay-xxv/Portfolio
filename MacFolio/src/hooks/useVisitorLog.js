@@ -7,7 +7,6 @@ const FP_TIMEOUT_MS = 4000;
 
 const FINGERPRINT_PUBLIC_KEY = import.meta.env.VITE_FINGERPRINT_PUBLIC_KEY || "";
 const FINGERPRINT_REGION = import.meta.env.VITE_FINGERPRINT_REGION || "ap";
-const THUMBMARK_API_KEY = import.meta.env.VITE_THUMBMARK_API_KEY || "";
 
 export function getVisitorId() {
   try {
@@ -151,51 +150,26 @@ function withTimeout(promise, ms) {
 }
 
 async function runStep3Fingerprint(step3) {
-  if (!step3?.provider) return null;
+  if (step3?.provider !== "fingerprint" || !FINGERPRINT_PUBLIC_KEY) return null;
 
   try {
-    // Apple / Safari / iOS -> Fingerprint.com
-    if (step3.provider === "fingerprint" && FINGERPRINT_PUBLIC_KEY) {
-      const fpMod = await withTimeout(import("@fingerprint/agent"), FP_TIMEOUT_MS);
-      const startFn = fpMod?.start || fpMod?.default?.start;
-      if (!startFn) return null;
+    const fpMod = await withTimeout(import("@fingerprint/agent"), FP_TIMEOUT_MS);
+    const startFn = fpMod?.start || fpMod?.default?.start;
+    if (!startFn) return null;
 
-      const agent = await withTimeout(
-        Promise.resolve(startFn({ apiKey: FINGERPRINT_PUBLIC_KEY, region: FINGERPRINT_REGION })),
-        FP_TIMEOUT_MS
-      );
-      if (!agent?.get) return null;
+    const agent = await withTimeout(
+      Promise.resolve(startFn({ apiKey: FINGERPRINT_PUBLIC_KEY, region: FINGERPRINT_REGION })),
+      FP_TIMEOUT_MS
+    );
+    if (!agent?.get) return null;
 
-      const result = await withTimeout(agent.get(), FP_TIMEOUT_MS);
-      const id = result?.visitor_id || result?.visitorId;
-      if (id) {
-        return {
-          fingerprintId: `fp_${id}`,
-          fpProvider: "fingerprint",
-          fpApiCalled: true,
-          fpIsBot: false,
-        };
-      }
-      return null;
-    }
-
-    // Windows / Android / Chrome -> ThumbmarkJS API
-    if (step3.provider === "thumbmark" && THUMBMARK_API_KEY) {
-      const tmMod = await withTimeout(import("@thumbmarkjs/thumbmarkjs"), FP_TIMEOUT_MS);
-      const Thumbmark = tmMod?.Thumbmark || tmMod?.default?.Thumbmark;
-      if (!Thumbmark) return null;
-
-      const tm = new Thumbmark({ api_key: THUMBMARK_API_KEY, logging: false });
-      const result = await withTimeout(tm.get(), FP_TIMEOUT_MS);
-      if (result?.visitorId) {
-        return {
-          fingerprintId: `tm_${result.visitorId}`,
-          fpProvider: "thumbmark",
-          fpApiCalled: true,
-          fpIsBot: Boolean(result?.info?.classification?.bot),
-        };
-      }
-      return null;
+    const result = await withTimeout(agent.get(), FP_TIMEOUT_MS);
+    const id = result?.visitor_id || result?.visitorId;
+    if (id) {
+      return {
+        fingerprintId: `fp_${id}`,
+        fpApiCalled: true,
+      };
     }
   } catch {
     // Adblocker / network failure -> fail gracefully and fall back to visitor_id
@@ -300,7 +274,7 @@ export default function useVisitorLog() {
           return;
         }
 
-        // Only run Step 3 fingerprinting if Step 2 did NOT already recognize the visitor
+        // Only run Step 3 Fingerprint if Step 2 did NOT already recognize the visitor
         let fpData = null;
         if (!session.knownVisitor && session.step3) {
           fpData = await runStep3Fingerprint(session.step3);
@@ -316,9 +290,7 @@ export default function useVisitorLog() {
               visitId: session.visitId,
               visitorId: session.visitorId,
               fingerprintId: fpData?.fingerprintId || null,
-              fpProvider: fpData?.fpProvider || null,
               fpApiCalled: Boolean(fpData?.fpApiCalled),
-              fpIsBot: Boolean(fpData?.fpIsBot),
               client,
             }),
           });

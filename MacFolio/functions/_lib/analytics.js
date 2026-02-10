@@ -46,15 +46,6 @@ export function currentMonthKey() {
   return new Date().toISOString().slice(0, 7); // e.g. "2026-12"
 }
 
-export function isAppleOrSafari(client = {}) {
-  const os = String(client.os || "");
-  const browser = String(client.browser || "");
-  return (
-    /^(iOS|macOS|iPadOS)$/i.test(os) ||
-    /\bSafari\b/i.test(browser)
-  );
-}
-
 export function cleanReferrer(referrer) {
   if (!referrer || typeof referrer !== "string") return null;
   if (referrer.includes("__cf_chl_tk")) return null;

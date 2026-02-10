@@ -130,7 +130,7 @@ export async function onRequestPost({ request, env }) {
       const guide = [
         "**📊 `/stats`**",
         "• **Usage:** `/stats`",
-        "• **What it does:** Shows live totals (Unique Humans, Active Last 24h, Gmail Captures, Total Raw Visits, Bots Filtered), Step 3 monthly API quota usage, and top 5 `?ref` tags.",
+        "• **What it does:** Shows live totals (Unique Humans, Active Last 24h, Gmail Captures, Total Raw Visits, Bots Filtered), monthly Fingerprint API quota usage, and top 5 `?ref` tags.",
         "",
         "**👥 `/visitors`**",
         "• **Usage:** `/visitors` *(latest 1)* · `/visitors count:5` *(latest 1–25)*",
@@ -181,7 +181,7 @@ export async function onRequestPost({ request, env }) {
       const todayIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
       const month = currentMonthKey();
 
-      const [humans, bots, totalVisits, gmails, last24h, topRefs, quotaRows] =
+      const [humans, bots, totalVisits, gmails, last24h, topRefs, fpQuota] =
         await Promise.all([
           env.DB.prepare(
             "SELECT COUNT(*) AS c FROM visitors WHERE is_bot = 0"
@@ -200,16 +200,13 @@ export async function onRequestPost({ request, env }) {
             "SELECT last_ref_tag AS tag, COUNT(*) AS c FROM visitors WHERE is_bot = 0 AND last_ref_tag IS NOT NULL GROUP BY last_ref_tag ORDER BY c DESC LIMIT 5"
           ).all(),
           env.DB.prepare(
-            "SELECT provider, used_count FROM api_quota WHERE month = ?"
+            "SELECT used_count FROM api_quota WHERE month = ? AND provider = 'fingerprint'"
           )
             .bind(month)
-            .all(),
+            .first(),
         ]);
 
-      const quotaMap = {};
-      for (const r of quotaRows?.results || []) {
-        quotaMap[r.provider] = Number(r.used_count ?? 0);
-      }
+      const fpUsed = Number(fpQuota?.used_count ?? 0);
 
       const refLines = (topRefs?.results || []).map(
         (r) => `• \`${r.tag}\`: **${r.c}**`
@@ -221,7 +218,7 @@ export async function onRequestPost({ request, env }) {
         `🎣 **Gmail Captures:** ${gmails?.c ?? 0}`,
         `📝 **Total Raw Visits:** ${totalVisits?.c ?? 0}`,
         `🤖 **Bots Filtered:** ${bots?.c ?? 0}`,
-        `🔑 **API Quota (${month}):** Fingerprint \`${quotaMap.fingerprint ?? 0}/${MONTHLY_API_CAP}\` · ThumbmarkJS \`${quotaMap.thumbmark ?? 0}/${MONTHLY_API_CAP}\``,
+        `🔑 **Fingerprint Quota (${month}):** \`${fpUsed}/${MONTHLY_API_CAP}\``,
         refLines.length ? `\n🏷 **Top Ref Tags:**\n${refLines.join("\n")}` : null,
       ]
         .filter(Boolean)

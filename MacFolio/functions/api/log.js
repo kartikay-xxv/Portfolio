@@ -3,7 +3,6 @@ import {
   VISITOR_COOKIE_NAME,
   MONTHLY_API_CAP,
   currentMonthKey,
-  isAppleOrSafari,
   cleanReferrer,
   getCookie,
   buildVisitorCookie,
@@ -122,7 +121,7 @@ export async function onRequestPost(context) {
 
   // ------------------------------------------------------------------
   // 2. INSTANT 0s VISIT LOG -> `visits` table + Discord `#visits`
-  //    Also decides Step 2 (known) vs Step 3 (provider + quota check)
+  //    Decides Step 2 (known) vs Step 3 (Fingerprint + monthly quota)
   // ------------------------------------------------------------------
   if (action === "visit") {
     try {
@@ -223,17 +222,16 @@ export async function onRequestPost(context) {
         });
       }
 
-      // Step 3 eligibility: Check monthly API quota for the matched device tier
-      const provider = isAppleOrSafari(client) ? "fingerprint" : "thumbmark";
+      // Step 3 eligibility: Check monthly Fingerprint API quota
       const month = currentMonthKey();
       const quotaRow = await env.DB.prepare(
-        "SELECT used_count FROM api_quota WHERE month = ? AND provider = ?"
+        "SELECT used_count FROM api_quota WHERE month = ? AND provider = 'fingerprint'"
       )
-        .bind(month, provider)
+        .bind(month)
         .first();
 
       const used = Number(quotaRow?.used_count ?? 0);
-      const step3 = used < MONTHLY_API_CAP ? { provider } : null;
+      const step3 = used < MONTHLY_API_CAP ? { provider: "fingerprint" } : null;
 
       return jsonWithOptionalCookie({
         ok: true,
@@ -263,33 +261,21 @@ export async function onRequestPost(context) {
         typeof body.fingerprintId === "string" && body.fingerprintId.length >= 6 && body.fingerprintId.length <= 120
           ? body.fingerprintId
           : null;
-      const fpProvider =
-        body.fpProvider === "fingerprint" || body.fpProvider === "thumbmark"
-          ? body.fpProvider
-          : null;
       const fpApiCalled = body.fpApiCalled === true;
-      const fpIsBot = body.fpIsBot === true;
 
-      // Track Step 3 monthly API call count whenever a provider was invoked
-      if (fpApiCalled && fpProvider) {
+      // Track monthly Fingerprint API call count whenever Step 3 ran
+      if (fpApiCalled) {
         await env.DB.prepare(`
           INSERT INTO api_quota (month, provider, used_count)
-          VALUES (?, ?, 1)
+          VALUES (?, 'fingerprint', 1)
           ON CONFLICT(month, provider) DO UPDATE SET used_count = api_quota.used_count + 1
         `)
-          .bind(currentMonthKey(), fpProvider)
+          .bind(currentMonthKey())
           .run();
       }
 
-      // Never insert bots into `visitors` (Step 1 static check or Step 3 Thumbmark bot signal)
-      if (isBot === 1 || fpIsBot) {
-        if (fpIsBot && visitId) {
-          await env.DB.prepare(
-            "UPDATE visits SET is_bot = 1, bot_reason = COALESCE(bot_reason, 'thumbmark_bot') WHERE id = ?"
-          )
-            .bind(visitId)
-            .run();
-        }
+      // Never insert bots into `visitors`
+      if (isBot === 1) {
         return jsonWithOptionalCookie({
           ok: true,
           visitorId,
@@ -328,7 +314,7 @@ export async function onRequestPost(context) {
 
         if (fpMatch) {
           existing = fpMatch;
-          matchMethod = fpProvider === "fingerprint" ? "Fingerprint" : "ThumbmarkJS";
+          matchMethod = "Fingerprint";
         }
       }
 
@@ -376,7 +362,7 @@ export async function onRequestPost(context) {
 
       await env.DB.prepare(`
         INSERT INTO visitors (
-          visitor_id, unique_visitor_no, fingerprint_id, fp_provider,
+          visitor_id, unique_visitor_no, fingerprint_id,
           id_source, is_bot, bot_reason, visit_count, total_duration_sec,
           first_seen, last_seen,
           first_ref_tag, last_ref_tag, first_referrer, last_referrer, last_landing_path,
@@ -386,7 +372,7 @@ export async function onRequestPost(context) {
           language, languages, client_timezone, cpu_cores, device_memory,
           connection_type, color_scheme, user_agent
         ) VALUES (
-          ?, ?, ?, ?,
+          ?, ?, ?,
           ?, 0, NULL, 1, 0,
           ?, ?,
           ?, ?, ?, ?, ?,
@@ -399,7 +385,6 @@ export async function onRequestPost(context) {
         ON CONFLICT(visitor_id) DO UPDATE SET
           unique_visitor_no = COALESCE(visitors.unique_visitor_no, excluded.unique_visitor_no),
           fingerprint_id = COALESCE(visitors.fingerprint_id, excluded.fingerprint_id),
-          fp_provider = COALESCE(visitors.fp_provider, excluded.fp_provider),
           visit_count = visitors.visit_count + 1,
           last_seen = excluded.last_seen,
           last_ref_tag = COALESCE(excluded.last_ref_tag, visitors.last_ref_tag),
@@ -424,7 +409,7 @@ export async function onRequestPost(context) {
           user_agent = COALESCE(excluded.user_agent, visitors.user_agent)
       `)
         .bind(
-          canonicalVisitorId, uniqueVisitorNo, n(fingerprintId), n(fpProvider),
+          canonicalVisitorId, uniqueVisitorNo, n(fingerprintId),
           finalIdSource,
           now, now,
           n(client.refTag), n(client.refTag), n(referrer), n(referrer), n(client.landingPath),
@@ -436,12 +421,11 @@ export async function onRequestPost(context) {
         )
         .run();
 
-      const matchedViaStep3 =
-        isReturning && (matchMethod === "Fingerprint" || matchMethod === "ThumbmarkJS");
+      const matchedViaStep3 = isReturning && matchMethod === "Fingerprint";
 
       const lines = [
         `🆔 **Unique Visitor No:** ${uniqueVisitorNo}`,
-        matchedViaStep3 ? `🔍 **Matched Via:** ${matchMethod} (Incognito / New Session)` : null,
+        matchedViaStep3 ? `🔍 **Matched Via:** Fingerprint (Incognito / New Session)` : null,
         existing?.gmail_email ? `📧 **Known Gmail:** \`${existing.gmail_email}\`` : null,
         `📍 **Location:** ${location}`,
         `🌍 **IP:** \`${cfMeta.ip || "Unknown"}\``,

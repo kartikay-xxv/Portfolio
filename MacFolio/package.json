@@ -13,7 +13,6 @@
     "@fingerprint/agent": "^4.1.8",
     "@gsap/react": "^2.1.2",
     "@tailwindcss/vite": "^4.3.5",
-    "@thumbmarkjs/thumbmarkjs": "^1.13.0",
     "clsx": "^2.1.1",
     "dayjs": "^1.11.23",
     "gsap": "^3.15.1",
